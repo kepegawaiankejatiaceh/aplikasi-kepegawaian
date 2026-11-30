@@ -11,6 +11,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
 <style>.employee-search-row{display:flex;align-items:center;gap:8px;}
@@ -846,6 +847,8 @@ const NAV_ICONS = {
   pegawai: `<svg class="nav-icon" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19.128a9.38 9.38 0 0 0 2.625.372 9.337 9.337 0 0 0 4.121-.952 4.125 4.125 0 0 0-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 0 1 8.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0 1 11.964-3.07M12 6.375a3.375 3.375 0 1 1-6.75 0 3.375 3.375 0 0 1 6.75 0Zm8.25 2.25a2.625 2.625 0 1 1-5.25 0 2.625 2.625 0 0 1 5.25 0Z" /></svg>`
 };
 
+NAV_ICONS.absen = `<svg class="nav-icon" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6.75 3v2.25M17.25 3v2.25M3 18.75V7.5a2.25 2.25 0 0 1 2.25-2.25h13.5A2.25 2.25 0 0 1 21 7.5v11.25m-18 0A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75m-18 0v-7.5A2.25 2.25 0 0 1 5.25 9h13.5A2.25 2.25 0 0 1 21 11.25v7.5"/></svg>`;
+
 function buildNav() {
   tabNav.innerHTML = '';
 
@@ -912,7 +915,13 @@ function buildNav() {
     reportContainer.appendChild(b);
   });
 
-  // 4. Pengaturan
+  // 4. Absen SPRIN (menu utama: Daftar Hadir Uang Makan / Remun dalam bentuk file Word)
+  const btnAbsen = document.createElement('button');
+  btnAbsen.dataset.tab = 'absensprin';
+  btnAbsen.innerHTML = `${NAV_ICONS.absen} <span>Absen SPRIN</span>`;
+  tabNav.appendChild(btnAbsen);
+
+  // 5. Pengaturan
   const btnSettings = document.createElement('button');
   btnSettings.dataset.tab = 'pengaturan';
   btnSettings.innerHTML = `${NAV_ICONS.pengaturan} <span>Pengaturan</span>`;
@@ -954,6 +963,7 @@ function showTab(tab){
   if(tab === 'report:pegawai') renderRekapPegawai(true);
   else if(tab.startsWith('report:')) renderCategoryReport(tab.slice(7), true);
   if(tab === 'report:diklat') refreshDiklatSearch();
+  if(tab === 'absensprin') renderAbsenSprin();
   if(tab === 'cat:kgb') kgbOnOpen();
 }
 
@@ -1255,6 +1265,7 @@ async function refreshFromSheetsAndRender(){
     fetchBidangFromSheets(),
     fetchHolidaysFromSheets(),
     fetchDeferFromSheets(),
+    fetchAbsenPegawaiFromSheets(),
     fetchRekapPegawaiFromSheets(),
   ]);
   if(okRecords) await autoUpdateStatusCuti(); // Disetujui -> Berjalan / Selesai sesuai tanggal
@@ -1270,6 +1281,7 @@ function rerenderVisibleData(){
   if(tab === 'report:pegawai') renderRekapPegawai(false);
   else if(tab.startsWith('report:')) renderCategoryReport(tab.slice(7), false);
   if(tab === 'report:diklat') refreshDiklatSearch();
+  if(tab === 'absensprin'){ absenRefreshInfo(); absenRenderEmployees(); }
   if(tab === 'cat:kgb'){ renderKgbAkan(); renderRekapUsulModule('kgb', false); }
   if(tab === 'cat:cuti'){
     const activeSub = document.querySelector('#cutiMainTabs button.active');
@@ -5467,6 +5479,425 @@ function panelPengaturanHTML(){
 /* =========================================================
    INISIALISASI HALAMAN
    ========================================================= */
+/* =========================================================
+   ABSEN SPRIN — pembuat file Word "Daftar Hadir Pegawai" (Uang Makan & Remun)
+   Tata letak mengikuti contoh: kertas F4 (8,5 x 13 inci), margin 0,5 inci,
+   halaman 1 = 21 baris pertama, halaman 2 = sisa baris + tanda tangan.
+   ========================================================= */
+const ABSEN_BULAN = ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];
+const ABSEN_ROWS_PAGE1 = 21;
+function absenEsc(v){ return String(v == null ? '' : v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function absenIso(d){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+
+/** Daftar tanggal periode. uangmakan: 1..akhir bulan. remun: tgl 20 bulan ini .. tgl 19 bulan berikutnya. */
+function absenBuildDays(jenis, year, monthIdx, holidaySet){
+  const days = [];
+  const start = jenis === 'remun' ? new Date(year, monthIdx, 20) : new Date(year, monthIdx, 1);
+  const end = jenis === 'remun' ? new Date(year, monthIdx + 1, 19) : new Date(year, monthIdx + 1, 0);
+  for(let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)){
+    const wd = d.getDay();
+    days.push({ day: d.getDate(), bulan: ABSEN_BULAN[d.getMonth()], tahun: d.getFullYear(), iso: absenIso(d),
+      libur: wd === 0 || wd === 6 || holidaySet.has(absenIso(d)) });
+  }
+  return { days, start, end };
+}
+
+const ABSEN_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"';
+function absenFont(f){ return `<w:rFonts w:ascii="${f}" w:hAnsi="${f}" w:cs="${f}"/>`; }
+function absenRun(text, o={}){
+  const f = o.font || 'Calibri';
+  return `<w:r><w:rPr>${absenFont(f)}${o.b?'<w:b/><w:bCs/>':''}${o.sz?`<w:sz w:val="${o.sz}"/><w:szCs w:val="${o.sz}"/>`:''}${o.u?'<w:u w:val="single"/>':''}</w:rPr><w:t xml:space="preserve">${absenEsc(text)}</w:t></w:r>`;
+}
+function absenPara(runs, o={}){
+  return `<w:p><w:pPr>${o.pageBreakBefore?'<w:pageBreakBefore/>':''}${o.tabs?`<w:tabs><w:tab w:val="center" w:pos="${o.tabs}"/></w:tabs>`:''}${o.jc?`<w:jc w:val="${o.jc}"/>`:''}<w:rPr>${absenFont(o.font||'Calibri')}${o.sz?`<w:sz w:val="${o.sz}"/><w:szCs w:val="${o.sz}"/>`:''}</w:rPr></w:pPr>${runs||''}</w:p>`;
+}
+function absenLogoParagraph(pageBreakBefore){
+  return `<w:p><w:pPr>${pageBreakBefore?'<w:pageBreakBefore/>':''}<w:rPr>${absenFont('Calibri')}<w:b/></w:rPr></w:pPr><w:r><w:rPr>${absenFont('Calibri')}<w:b/><w:noProof/></w:rPr><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251658240" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>447040</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>-175895</wp:posOffset></wp:positionV><wp:extent cx="568325" cy="541020"/><wp:effectExtent l="19050" t="0" r="3175" b="0"/><wp:wrapNone/><wp:docPr id="1" name="Logo Kejaksaan" descr="Logo Kejaksaan"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="logo.jpeg" descr="Logo Kejaksaan"/><pic:cNvPicPr><a:picLocks noChangeAspect="1" noChangeArrowheads="1"/></pic:cNvPicPr></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdLogo"><a:clrChange><a:clrFrom><a:srgbClr val="FFFFFF"/></a:clrFrom><a:clrTo><a:srgbClr val="FFFFFF"><a:alpha val="0"/></a:srgbClr></a:clrTo></a:clrChange><a:lum contrast="20000"/></a:blip><a:srcRect/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr bwMode="auto"><a:xfrm><a:off x="0" y="0"/><a:ext cx="568325" cy="541020"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln w="9525"><a:noFill/></a:ln></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>${absenRun('        ',{b:true})}</w:p>`;
+}
+function absenCell(w, content, o={}){
+  const borders = o.borders ? `<w:tcBorders>${o.borders}</w:tcBorders>` : '';
+  return `<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="dxa"/>${o.span?`<w:gridSpan w:val="${o.span}"/>`:''}${borders}${o.vAlignCenter?'<w:vAlign w:val="center"/>':''}</w:tcPr>${content}</w:tc>`;
+}
+const ABSEN_BORDER_ALL = '<w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tblBorders>';
+
+/** Tabel identitas pegawai (NAMA, NIP/NRP, PANGKAT/GOL, JABATAN) + kolom kanan sesuai jenis dokumen. */
+function absenInfoTable(jenis, emp, halaman, periodeInfo){
+  const grid = jenis === 'remun' ? [1942,283,4120,567,1418,283,2248] : [1942,283,4971,425,1274,283,1683];
+  const total = grid.reduce((a,b)=>a+b,0);
+  const right = jenis === 'remun'
+    ? [['HALAMAN', String(halaman)], null, null, null]
+    : [['BULAN', periodeInfo.bulanNama], ['TAHUN', String(periodeInfo.tahun)], ['HALAMAN', String(halaman)], null];
+  const left = [['NAMA', emp.nama], ['NIP/NRP', emp.nipnrp], ['PANGKAT/GOL', emp.pangkat], ['JABATAN', emp.jabatan]];
+  const rows = left.map((l, i)=>{
+    const r = right[i];
+    const c = (idx, text, o)=> absenCell(grid[idx], absenPara(text === '' ? '' : absenRun(text, o)));
+    return `<w:tr>${c(0,l[0],{b:true})}${c(1,':')}${c(2,l[1])}${c(3,'')}${r?c(4,r[0],{b:true}):c(4,'')}${r?c(5,':'):c(5,'')}${r?c(6,r[1]):c(6,'')}</w:tr>`;
+  }).join('');
+  return `<w:tbl><w:tblPr><w:tblW w:w="${total}" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid>${grid.map(g=>`<w:gridCol w:w="${g}"/>`).join('')}</w:tblGrid>${rows}</w:tbl>`;
+}
+
+const ABSEN_GRID = [817,1793,2092,1624,1611,1624,1659];
+function absenMainTable(rows){
+  const g = ABSEN_GRID, total = g.reduce((a,b)=>a+b,0);
+  const hdrCell = (idx, lines, span)=> absenCell(span ? g[idx]+g[idx+1] : g[idx],
+    lines.map(t=> absenPara(absenRun(t,{b:true,font:'Times New Roman'}),{jc:'center',font:'Times New Roman'})).join(''), { span, vAlignCenter:true });
+  const header = `<w:tr><w:trPr><w:trHeight w:val="853"/><w:jc w:val="center"/></w:trPr>${hdrCell(0,['Tanggal'],2)}${hdrCell(2,['Jam','Masuk'])}${hdrCell(3,['Paraf','Pegawai'])}${hdrCell(4,['Jam','Pulang'])}${hdrCell(5,['Paraf','Pegawai'])}${hdrCell(6,['Keterangan'])}</w:tr>`;
+  const cell = (idx, text, borders)=> absenCell(g[idx], absenPara(text ? absenRun(text,{font:'Times New Roman'}) : '', {jc:'center', font:'Times New Roman'}), { vAlignCenter:true, borders });
+  const body = rows.map(r=>{
+    const dash = r.libur ? '--' : '';
+    return `<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="552"/><w:jc w:val="center"/></w:trPr>${cell(0,String(r.day),'<w:right w:val="nil"/>')}${cell(1,r.bulan+' '+r.tahun,'<w:left w:val="nil"/>')}${cell(2,dash)}${cell(3,dash)}${cell(4,dash)}${cell(5,dash)}${cell(6,r.libur?'LIBUR':'')}</w:tr>`;
+  }).join('');
+  return `<w:tbl><w:tblPr><w:tblW w:w="${total}" w:type="dxa"/><w:jc w:val="center"/>${ABSEN_BORDER_ALL}<w:tblLayout w:type="fixed"/><w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid>${g.map(x=>`<w:gridCol w:w="${x}"/>`).join('')}</w:tblGrid>${header}${body}</w:tbl>`;
+}
+
+function absenSignatureTable(sig){
+  const p = (text, o={})=> absenPara(text ? absenRun(text,{u:o.u}) : '', {jc:'center'});
+  const right = [ p(`${sig.kota}, ${sig.bulanTahun}`), p(sig.jabatan), p(''), p(''), p(''), p(sig.nama,{u:true}), p(sig.pangkat), p('NIP. '+sig.nip) ].join('');
+  return `<w:tbl><w:tblPr><w:tblW w:w="11016" w:type="dxa"/><w:jc w:val="center"/><w:tblLayout w:type="fixed"/><w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid><w:gridCol w:w="5495"/><w:gridCol w:w="850"/><w:gridCol w:w="4671"/></w:tblGrid><w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="2167"/><w:jc w:val="center"/></w:trPr>${absenCell(5495,absenPara(''))}${absenCell(850,absenPara(''))}${absenCell(4671,right)}</w:tr></w:tbl>`;
+}
+
+function absenKopAndTitle(jenis, periodeInfo, pageBreakBefore){
+  let x = absenLogoParagraph(pageBreakBefore);
+  x += absenPara('');
+  x += absenPara(absenRun('KEJAKSAAN TINGGI ACEH',{font:'Tahoma',sz:20,u:true}), {tabs:5400});
+  x += absenPara('', {tabs:5400});
+  x += absenPara(absenRun('DAFTAR HADIR PEGAWAI',{b:true,sz:28}), {jc:'center', sz:28});
+  if(jenis === 'remun') x += absenPara(absenRun(periodeInfo.judulPeriode,{b:true,sz:28}), {jc:'center', sz:28});
+  x += absenPara('', {jc:'center'});
+  return x;
+}
+
+/** Satu pegawai = 2 halaman (halaman 1: 21 baris pertama; halaman 2: sisa baris + tanda tangan). */
+function absenEmployeeXml(jenis, emp, days, periodeInfo, sig, pageBreakBefore){
+  const first = days.slice(0, ABSEN_ROWS_PAGE1), rest = days.slice(ABSEN_ROWS_PAGE1);
+  let x = absenKopAndTitle(jenis, periodeInfo, pageBreakBefore);
+  x += absenInfoTable(jenis, emp, 1, periodeInfo) + absenPara('');
+  x += absenMainTable(first);
+  x += absenKopAndTitle(jenis, periodeInfo, true);
+  x += absenInfoTable(jenis, emp, 2, periodeInfo) + absenPara('');
+  x += absenMainTable(rest) + absenPara('', {sz:20});
+  x += absenSignatureTable(sig);
+  return x;
+}
+
+function absenPeriodeInfo(jenis, year, monthIdx, range){
+  const up = s=> s.toUpperCase();
+  return {
+    tahun: year, bulanNama: ABSEN_BULAN[monthIdx],
+    judulPeriode: `PERIODE ${range.start.getDate()} ${up(ABSEN_BULAN[range.start.getMonth()])} ${range.start.getFullYear()} S.D ${range.end.getDate()} ${up(ABSEN_BULAN[range.end.getMonth()])} ${range.end.getFullYear()}`,
+  };
+}
+
+/** Membuat berkas .docx (Uint8Array via JSZip). opts: {jenis, year, monthIdx, employees[], holidays[], signature{}} */
+async function absenBuildDocx(JSZipLib, logoBase64, opts){
+  const holidaySet = new Set(opts.holidays || []);
+  const range = absenBuildDays(opts.jenis, opts.year, opts.monthIdx, holidaySet);
+  const info = absenPeriodeInfo(opts.jenis, opts.year, opts.monthIdx, range);
+  let body = '';
+  opts.employees.forEach((emp, i)=>{ body += absenEmployeeXml(opts.jenis, emp, range.days, info, opts.signature, i > 0); });
+  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${ABSEN_NS}><w:body>${body}<w:sectPr><w:pgSz w:w="12240" w:h="18720"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr></w:body></w:document>`;
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/><w:lang w:val="en-US" w:eastAsia="en-US" w:bidi="ar-SA"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style><w:style w:type="table" w:default="1" w:styleId="TableNormal"><w:name w:val="Normal Table"/><w:uiPriority w:val="99"/><w:semiHidden/><w:unhideWhenUsed/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style></w:styles>`;
+  const zip = new JSZipLib();
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`, { createFolders: false });
+  zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`, { createFolders: false });
+  zip.file('word/_rels/document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rIdLogo" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/logo.jpeg"/></Relationships>`, { createFolders: false });
+  zip.file('word/document.xml', documentXml, { createFolders: false });
+  zip.file('word/styles.xml', stylesXml, { createFolders: false });
+  zip.file('word/media/logo.jpeg', logoBase64, { base64: true, createFolders: false });
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+}
+
+const ABSEN_LOGO_B64 = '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';
+
+/* ---------- Menu Laporan > Absen SPRIN ---------- */
+const ABSEN_SIG_DEFAULT = { kota:'Banda Aceh', jabatan:'Asisten Pembinaan,', nama:'HERU ANGGORO, S.H., M.H.', pangkat:'Jaksa Utama Pratama', nip:'197507142000031004' };
+function absenState(){
+  if(!state.absen) state.absen = { employees:[], holidays:[], sigDateDirty:false, ready:false };
+  return state.absen;
+}
+function panelAbsenSprinHTML(){
+  const monthOpts = ABSEN_BULAN.map((b,i)=> `<option value="${i}">${b}</option>`).join('');
+  return `
+  <section class="panel" id="panel-absensprin">
+    <div class="card">
+      <h2>Absen SPRIN</h2>
+      <p class="hint">Membuat file Word <b>Daftar Hadir Pegawai</b> (Uang Makan atau Remun) untuk satu atau beberapa pegawai; satu pegawai = 2 halaman. Hari Sabtu dan Minggu otomatis ditulis "LIBUR". Uang Makan: tanggal 1 sampai akhir bulan. Remun: tanggal 20 bulan terpilih sampai tanggal 19 bulan berikutnya.</p>
+      <div class="field-grid">
+        <div class="field"><label>Jenis Dokumen</label>
+          <select id="absenJenis"><option value="uangmakan">Uang Makan</option><option value="remun">Remun</option></select></div>
+        <div class="field"><label id="absenBulanLabel">Bulan</label><select id="absenBulan">${monthOpts}</select></div>
+        <div class="field"><label>Tahun</label><input type="number" id="absenTahun" min="2000" max="2100"></div>
+      </div>
+      <div class="report-meta" id="absenPeriodeInfo"></div>
+
+      <h3 style="margin-top:18px;">Pegawai</h3>
+      <p class="hint" style="margin-top:0;">Daftar pegawai tersimpan otomatis di Google Sheets (tab "Absen SPRIN"), jadi tetap ada saat aplikasi dibuka kembali dan sama di semua perangkat.</p>
+      <div class="field-grid">
+        <div class="field full employee-search">
+          <label>Tambah Pegawai (nama / NIP) — bisa lebih dari satu</label>
+          <div class="employee-search-row"><input type="text" id="absenSearch" autocomplete="off" placeholder="Ketik minimal 2 huruf..."></div>
+          <div class="employee-results" id="absenResults" style="display:none;"></div>
+        </div>
+      </div>
+      <div class="report-meta" id="absenEmpCount" style="font-weight:600;"></div>
+      <div class="report-meta" id="absenSaveStatus"></div>
+      <div id="absenEmpList"></div>
+
+      <h3 style="margin-top:18px;">Hari Libur / Tanggal Merah</h3>
+      <p class="hint" style="margin-top:0;">Sabtu dan Minggu sudah otomatis LIBUR. Tambahkan tanggal merah atau cuti bersama lainnya secara manual:</p>
+      <div class="toggle-row" style="margin-bottom:8px;">
+        <input type="checkbox" id="absenPakaiTglMerah" checked>
+        <label for="absenPakaiTglMerah">Sertakan juga daftar tanggal merah dari Pengaturan Cuti (<span id="absenTglMerahCount">0</span> tanggal)</label>
+      </div>
+      <div class="field-grid">
+        <div class="field"><label>Tanggal Libur</label><input type="date" id="absenLiburDate"></div>
+        <div class="field"><label>&nbsp;</label><button type="button" class="btn secondary" id="absenLiburAdd">Tambah</button></div>
+      </div>
+      <div id="absenLiburList"></div>
+
+      <h3 style="margin-top:18px;">Penandatangan</h3>
+      <div class="field-grid">
+        <div class="field"><label>Kota</label><input type="text" id="absenSigKota"></div>
+        <div class="field"><label>Bulan &amp; Tahun</label><input type="text" id="absenSigBulanTahun"></div>
+        <div class="field"><label>Jabatan</label><input type="text" id="absenSigJabatan"></div>
+        <div class="field"><label>Nama</label><input type="text" id="absenSigNama"></div>
+        <div class="field"><label>Pangkat</label><input type="text" id="absenSigPangkat"></div>
+        <div class="field"><label>NIP</label><input type="text" id="absenSigNip"></div>
+      </div>
+
+      <div class="btn-row"><button type="button" class="btn accent" id="absenGenerate">Buat File Word</button></div>
+      <div id="absenBanner"></div>
+    </div>
+  </section>`;
+}
+function absenHolidayList(){
+  const a = absenState(), set = new Set(a.holidays);
+  if(document.getElementById('absenPakaiTglMerah')?.checked) cutiHolidaySet().forEach(h=> set.add(h));
+  return Array.from(set);
+}
+function absenRefreshInfo(){
+  const el = document.getElementById('absenPeriodeInfo');
+  if(!el) return;
+  const jenis = document.getElementById('absenJenis').value;
+  const year = parseInt(document.getElementById('absenTahun').value, 10);
+  const monthIdx = parseInt(document.getElementById('absenBulan').value, 10);
+  document.getElementById('absenBulanLabel').textContent = jenis === 'remun' ? 'Bulan Mulai (tanggal 20)' : 'Bulan';
+  document.getElementById('absenTglMerahCount').textContent = cutiHolidaySet().size;
+  if(!(year >= 2000 && year <= 2100)){ el.textContent = 'Isi tahun yang valid (2000–2100).'; return; }
+  const H = new Set(absenHolidayList());
+  const { days, start, end } = absenBuildDays(jenis, year, monthIdx, H);
+  const weekend = days.filter(d=>{ const wd = new Date(d.iso+'T00:00:00').getDay(); return wd === 0 || wd === 6; }).length;
+  const libur = days.filter(d=> d.libur).length;
+  el.textContent = `Periode: ${start.getDate()} ${ABSEN_BULAN[start.getMonth()]} ${start.getFullYear()} s.d. ${end.getDate()} ${ABSEN_BULAN[end.getMonth()]} ${end.getFullYear()} • ${days.length} hari • ${libur} LIBUR (Sabtu/Minggu ${weekend}, tanggal merah ${libur - weekend}) • ${days.length - libur} hari kerja`;
+  const a = absenState();
+  if(!a.sigDateDirty){
+    const nm = (monthIdx + 1) % 12, ny = monthIdx === 11 ? year + 1 : year;
+    document.getElementById('absenSigBulanTahun').value = `${ABSEN_BULAN[nm]} ${ny}`;
+  }
+}
+function absenEmpKey(e){
+  const d = kgbNip(e.nipnrp);
+  return d.length >= 10 ? d : 'n:' + String(e.nama || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+function absenSetStatus(text, warn){
+  const el = document.getElementById('absenSaveStatus');
+  if(el){ el.textContent = text; el.style.color = warn ? 'var(--danger, #b42318)' : ''; }
+}
+function absenRenderEmployees(){
+  const a = absenState(), box = document.getElementById('absenEmpList');
+  const cnt = document.getElementById('absenEmpCount');
+  if(cnt) cnt.textContent = a.employees.length ? `Jumlah pegawai: ${a.employees.length} orang` : '';
+  if(!a.employees.length){ box.innerHTML = '<div class="hint">Belum ada pegawai. Cari dan pilih pegawai di atas.</div>'; return; }
+  box.innerHTML = a.employees.map((e,i)=> `
+    <div class="card" style="padding:12px;margin:8px 0;">
+      <div style="font-weight:600;margin-bottom:8px;">No. ${i+1}</div>
+      <div class="field-grid">
+        <div class="field"><label>Nama</label><input type="text" data-absen-i="${i}" data-absen-f="nama" value="${dkEsc(e.nama)}"></div>
+        <div class="field"><label>NIP/NRP</label><input type="text" data-absen-i="${i}" data-absen-f="nipnrp" value="${dkEsc(e.nipnrp)}"></div>
+        <div class="field"><label>Pangkat/Gol</label><input type="text" data-absen-i="${i}" data-absen-f="pangkat" value="${dkEsc(e.pangkat)}"></div>
+        <div class="field"><label>Jabatan</label><input type="text" data-absen-i="${i}" data-absen-f="jabatan" value="${dkEsc(e.jabatan)}"></div>
+      </div>
+      <button type="button" class="btn danger" data-absen-del="${i}" style="padding:6px 12px;">Hapus</button>
+    </div>`).join('');
+}
+/** Simpan/perbarui satu pegawai ke sheet "Absen SPRIN". Mengembalikan pesan galat atau '' bila berhasil. */
+async function absenPersist(emp){
+  const a = absenState();
+  a.busy = (a.busy || 0) + 1;
+  try{
+    const res = await apiPost({ type:'absenPegawai', aksi:'simpan', item:{ nipnrp:emp.nipnrp, nama:emp.nama, pangkat:emp.pangkat, jabatan:emp.jabatan }, kunciLama: emp.savedKey || '' });
+    if(!res || res.error || typeof res.count !== 'number') return (res && res.error) ? res.error : 'Web App belum diperbarui atau koneksi bermasalah.';
+    emp.savedKey = absenEmpKey(emp);
+    return '';
+  } finally { a.busy--; }
+}
+async function absenRemoveRemote(emp){
+  const a = absenState();
+  a.busy = (a.busy || 0) + 1;
+  try{
+    const res = await apiPost({ type:'absenPegawai', aksi:'hapus', kunci: emp.savedKey || absenEmpKey(emp) });
+    return (!res || res.error || typeof res.count !== 'number') ? ((res && res.error) ? res.error : 'Web App belum diperbarui atau koneksi bermasalah.') : '';
+  } finally { a.busy--; }
+}
+/** Mengambil daftar pegawai Absen SPRIN dari Google Sheets (ikut polling; sama di semua perangkat). */
+async function fetchAbsenPegawaiFromSheets(){
+  const url = state.settings.webAppUrl;
+  if(!url) return false;
+  try{
+    const res = await fetch(`${url}?action=getAbsenPegawai`);
+    const json = await res.json();
+    if(json.error || !Array.isArray(json.items)) return false;
+    const a = absenState();
+    if(a.busy) return true; // ada simpan/hapus yang sedang berjalan
+    const incoming = json.items.map(it=> ({ nama:it.nama||'', nipnrp:it.nipnrp||'', pangkat:it.pangkat||'', jabatan:it.jabatan||'' }));
+    const sig = list=> JSON.stringify(list.map(e=> [e.nama, e.nipnrp, e.pangkat, e.jabatan]));
+    if(sig(incoming) !== sig(a.employees)){
+      const box = document.getElementById('absenEmpList');
+      if(box && box.contains(document.activeElement)) return true; // jangan mengganggu saat sedang mengetik
+      a.employees = incoming.map(e=> Object.assign(e, { savedKey: absenEmpKey(e) }));
+      absenRenderEmployees();
+    }
+    a.loaded = true;
+    return true;
+  }catch(err){ return false; }
+}
+function absenRenderHolidays(){
+  const a = absenState(), box = document.getElementById('absenLiburList');
+  if(!a.holidays.length){ box.innerHTML = ''; return; }
+  box.innerHTML = a.holidays.slice().sort().map(h=>
+    `<span class="badge unsynced" style="margin:2px 6px 2px 0;">${dkEsc(h)} <button type="button" data-absen-delh="${dkEsc(h)}" style="border:none;background:none;cursor:pointer;">&times;</button></span>`).join('');
+}
+function absenFileName(jenis, year, monthIdx, emps){
+  const pre = jenis === 'remun' ? 'REMUN' : 'UANG_MAKAN';
+  if(emps.length === 1){
+    const tokens = String(emps[0].nama).split(',')[0].trim().split(/\s+/).filter(Boolean);
+    const last = (tokens[tokens.length - 1] || 'PEGAWAI').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return `${pre}_${last || 'PEGAWAI'}.docx`;
+  }
+  return `${pre}_${ABSEN_BULAN[monthIdx].toUpperCase()}_${year}.docx`;
+}
+async function absenGenerate(){
+  const a = absenState(), btn = document.getElementById('absenGenerate');
+  const jenis = document.getElementById('absenJenis').value;
+  const year = parseInt(document.getElementById('absenTahun').value, 10);
+  const monthIdx = parseInt(document.getElementById('absenBulan').value, 10);
+  if(!(year >= 2000 && year <= 2100)){ showBanner('absenBanner','warn','Isi tahun yang valid (2000–2100).'); return; }
+  if(!a.employees.length){ showBanner('absenBanner','warn','Tambahkan minimal satu pegawai.'); return; }
+  if(typeof JSZip === 'undefined'){ showBanner('absenBanner','warn','Pustaka pembuat file Word (JSZip) belum termuat. Periksa koneksi internet lalu muat ulang halaman.'); return; }
+  const v = id=> document.getElementById(id).value.trim();
+  const signature = { kota:v('absenSigKota'), bulanTahun:v('absenSigBulanTahun'), jabatan:v('absenSigJabatan'), nama:v('absenSigNama'), pangkat:v('absenSigPangkat'), nip:v('absenSigNip') };
+  btn.disabled = true;
+  try{
+    const buf = await absenBuildDocx(JSZip, ABSEN_LOGO_B64, { jenis, year, monthIdx, employees:a.employees, holidays:absenHolidayList(), signature });
+    const blob = new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+    const name = absenFileName(jenis, year, monthIdx, a.employees);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob); link.download = name;
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(()=> URL.revokeObjectURL(link.href), 5000);
+    showBanner('absenBanner','ok', `File "${dkEsc(name)}" dibuat (${a.employees.length} pegawai, ${a.employees.length * 2} halaman).`);
+  }catch(err){
+    showBanner('absenBanner','warn','Gagal membuat file Word: ' + dkEsc(err.message));
+  }
+  btn.disabled = false;
+}
+function renderAbsenSprin(){
+  const a = absenState();
+  if(!a.ready){
+    const now = new Date();
+    document.getElementById('absenBulan').value = String(now.getMonth());
+    document.getElementById('absenTahun').value = now.getFullYear();
+    document.getElementById('absenSigKota').value = ABSEN_SIG_DEFAULT.kota;
+    document.getElementById('absenSigJabatan').value = ABSEN_SIG_DEFAULT.jabatan;
+    document.getElementById('absenSigNama').value = ABSEN_SIG_DEFAULT.nama;
+    document.getElementById('absenSigPangkat').value = ABSEN_SIG_DEFAULT.pangkat;
+    document.getElementById('absenSigNip').value = ABSEN_SIG_DEFAULT.nip;
+    a.ready = true;
+  }
+  absenRefreshInfo(); absenRenderEmployees(); absenRenderHolidays();
+  fetchAbsenPegawaiFromSheets();
+}
+function wireAbsenSprin(){
+  const a = absenState();
+  ['absenJenis','absenBulan','absenTahun','absenPakaiTglMerah'].forEach(id=>{
+    const el = document.getElementById(id);
+    el.addEventListener('change', absenRefreshInfo);
+    el.addEventListener('input', absenRefreshInfo);
+  });
+  document.getElementById('absenSigBulanTahun').addEventListener('input', ()=>{ a.sigDateDirty = true; });
+  // cari & tambah pegawai (lebih dari satu)
+  const input = document.getElementById('absenSearch'), box = document.getElementById('absenResults');
+  input.addEventListener('input', ()=>{
+    const q = input.value.trim().toLowerCase();
+    if(q.length < 2){ box.style.display = 'none'; return; }
+    const qd = q.replace(/\D/g, '');
+    const matches = state.employees.filter(e=> String(e.nama||'').toLowerCase().includes(q) || (qd.length >= 4 && String(e.nip||'').replace(/\D/g,'').includes(qd))).slice(0, 12);
+    if(!matches.length){ box.innerHTML = '<div>Tidak ditemukan</div>'; box.style.display = 'block'; return; }
+    box.innerHTML = matches.map((e,i)=> `<div data-idx="${i}">${dkEsc(e.nama)} — ${dkEsc(String(e.nip||'-').replace(/^'+/,''))}</div>`).join('');
+    box.style.display = 'block';
+    box.querySelectorAll('div[data-idx]').forEach(div=>{
+      div.addEventListener('click', ()=>{
+        const e = matches[parseInt(div.dataset.idx, 10)];
+        const nipnrp = String(e.nip||'').replace(/^'+/,'').trim();
+        const dup = a.employees.some(x=> kgbNip(x.nipnrp) && kgbNip(x.nipnrp) === kgbNip(nipnrp));
+        input.value = ''; box.style.display = 'none';
+        if(dup){ showBanner('absenBanner','warn', `${dkEsc(e.nama)} sudah ada dalam daftar.`); return; }
+        const emp = { nama:e.nama||'', nipnrp, pangkat:e.golongan||'', jabatan:e.jabatan||'', savedKey:'' };
+        a.employees.push(emp);
+        absenRenderEmployees();
+        document.getElementById('absenBanner').innerHTML = '';
+        absenSetStatus('Menyimpan ke Google Sheets...');
+        absenPersist(emp).then(err=>{
+          if(err){
+            a.employees = a.employees.filter(x=> x !== emp); absenRenderEmployees();
+            absenSetStatus('', false);
+            showBanner('absenBanner','warn', `Pegawai ${dkEsc(emp.nama)} belum tersimpan ke Google Sheets dan dibatalkan: ${dkEsc(err)}`);
+          } else absenSetStatus('Tersimpan di Google Sheets.');
+        });
+      });
+    });
+  });
+  document.addEventListener('click', ev=>{ if(!ev.target.closest('#panel-absensprin .employee-search')) box.style.display = 'none'; });
+  document.getElementById('absenEmpList').addEventListener('input', ev=>{
+    const el = ev.target.closest('[data-absen-f]'); if(!el) return;
+    a.employees[parseInt(el.dataset.absenI,10)][el.dataset.absenF] = el.value;
+  });
+  document.getElementById('absenEmpList').addEventListener('change', ev=>{
+    const el = ev.target.closest('[data-absen-f]'); if(!el) return;
+    const emp = a.employees[parseInt(el.dataset.absenI,10)]; if(!emp) return;
+    absenSetStatus('Menyimpan ke Google Sheets...');
+    absenPersist(emp).then(err=>{
+      if(err) absenSetStatus('Perubahan belum tersimpan ke Google Sheets: ' + err, true);
+      else absenSetStatus('Tersimpan di Google Sheets.');
+    });
+  });
+  document.getElementById('absenEmpList').addEventListener('click', ev=>{
+    const del = ev.target.closest('[data-absen-del]'); if(!del) return;
+    const idx = parseInt(del.dataset.absenDel,10), emp = a.employees[idx]; if(!emp) return;
+    a.employees.splice(idx, 1); absenRenderEmployees();
+    absenSetStatus('Menyimpan ke Google Sheets...');
+    absenRemoveRemote(emp).then(err=>{
+      if(err){
+        a.employees.splice(Math.min(idx, a.employees.length), 0, emp); absenRenderEmployees();
+        absenSetStatus('Gagal menghapus dari Google Sheets: ' + err, true);
+      } else absenSetStatus('Tersimpan di Google Sheets.');
+    });
+  });
+  // hari libur manual
+  document.getElementById('absenLiburAdd').addEventListener('click', ()=>{
+    const d = document.getElementById('absenLiburDate').value;
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(d)){ showBanner('absenBanner','warn','Pilih tanggal libur terlebih dahulu.'); return; }
+    if(!a.holidays.includes(d)) a.holidays.push(d);
+    document.getElementById('absenLiburDate').value = '';
+    absenRenderHolidays(); absenRefreshInfo();
+  });
+  document.getElementById('absenLiburList').addEventListener('click', ev=>{
+    const b = ev.target.closest('[data-absen-delh]'); if(!b) return;
+    a.holidays = a.holidays.filter(h=> h !== b.dataset.absenDelh); absenRenderHolidays(); absenRefreshInfo();
+  });
+  document.getElementById('absenGenerate').addEventListener('click', absenGenerate);
+}
+
 async function init(){
   buildNav();
   mainArea.innerHTML =
@@ -5476,6 +5907,7 @@ async function init(){
     panelCutiHTML() +
     USUL_MODULE_KEYS.map(k=> k==='kgb' ? panelKgbHTML() : panelUsulModuleHTML(k)).join('') +
     panelRekapPegawaiHTML() +
+    panelAbsenSprinHTML() +
     CATEGORIES.map(reportPanelHTML).join('') +
     panelPengaturanHTML();
 
@@ -5528,6 +5960,7 @@ async function init(){
   wireCategoryReports();
   wireDiklatSearch();
   wireRekapPegawaiPanel();
+  wireAbsenSprin();
   renderRekapPegawai(true);
 
   document.getElementById('btnSaveSettings').addEventListener('click', async ()=>{
